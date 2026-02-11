@@ -1,0 +1,2 @@
+# ZookeeperPropertySourcePostProcessor is no longer needed
+# Properties are registered via ZookeeperPropertySourceRegistrar
