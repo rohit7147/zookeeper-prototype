@@ -1,2 +1,1 @@
-# ZookeeperPropertySourcePostProcessor is no longer needed
-# Properties are registered via ZookeeperPropertySourceRegistrar
+org.springframework.context.ApplicationListener=com.zookeeper.prototype.configuration.ZookeeperPropertySourceInitializer

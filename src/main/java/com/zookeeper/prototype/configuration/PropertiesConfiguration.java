@@ -1,3 +1,4 @@
+// filepath: /Users/b0225645/Desktop/WorkSpace/zookeeper-prototype/src/main/java/com/zookeeper/prototype/configuration/PropertiesConfiguration.java
 package com.zookeeper.prototype.configuration;
 
 import java.util.HashMap;
@@ -10,11 +11,17 @@ import org.apache.zookeeper.Watcher;
 import org.apache.zookeeper.ZooKeeper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.cloud.context.refresh.ContextRefresher;
+import org.springframework.cloud.context.scope.refresh.RefreshScope;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.event.EventListener;
+import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.MutablePropertySources;
 
 @Configuration
 public class PropertiesConfiguration {
@@ -27,195 +34,160 @@ public class PropertiesConfiguration {
     @Value("${zookeeper.session-timeout}")
     private int sessionTimeout;
 
-    @Value("${zookeeper.app-name}")
-    private String appName;
-
     @Value("${zookeeper.config-path}")
     private String configPath;
 
+    @Autowired
+    private ConfigurableEnvironment environment;
+
+    @Autowired
+    private CustomHikariDataSource customDataSource;
+    
+    @Autowired
+    private ContextRefresher contextRefresher;
+
+    @Autowired
+    private RefreshScope refreshScope;
+
     private ZooKeeper zooKeeper;
+    
     private final Map<String, String> cachedProperties = new ConcurrentHashMap<>();
 
     @Bean(name = "zookeeperClient")
     public ZooKeeper zookeeperClient() throws Exception {
-        logger.info("Initializing ZooKeeper client...");
-        logger.info("Connect String: {}", zkConnectString);
-        logger.info("Session Timeout: {}", sessionTimeout);
-        logger.info("App Name: {}", appName);
-        logger.info("Config Path: {}", configPath);
-        
-        zooKeeper = new ZooKeeper(zkConnectString, sessionTimeout, event -> {
-            logger.info("ZooKeeper Event: {}", event);
+        logger.info("Initializing ZooKeeper client for watchers...");
+
+        this.zooKeeper = new ZooKeeper(zkConnectString, sessionTimeout, event -> {
+            logger.debug("ZooKeeper Event: {}", event);
         });
-        
+
         return zooKeeper;
     }
 
     @EventListener(ApplicationReadyEvent.class)
-    public void verifyZookeeperConnection() {
-        try {
-            if (zooKeeper != null && zooKeeper.getState().isAlive()) {
-                logger.info("✓ ZooKeeper connection SUCCESSFUL!");
-                logger.info("✓ Connected to: {}", zkConnectString);
-                logger.info("✓ Session ID: {}", zooKeeper.getSessionId());
-                
-                // Try to verify config path exists or create it
-                if (zooKeeper.exists(configPath, false) != null) {
-                    logger.info("✓ Config path exists: {}", configPath);
-                    
-                    // Load all properties on startup
-                    loadAllPropertiesFromZookeeper();
-                    
-                    // Set up watchers for real-time change detection
-                    setupWatchersForAllProperties();
-                } else {
-                    logger.warn("⚠ Config path does not exist: {}", configPath);
-                    logger.info("  Creating config path...");
-                    createPathIfNotExists(configPath);
-                }
-            } else {
-                logger.error("✗ ZooKeeper connection FAILED!");
-            }
-        } catch (Exception e) {
-            logger.error("✗ Error verifying ZooKeeper connection: {}", e.getMessage(), e);
-        }
-    }
+    public void setupWatchersAndSyncCache() {
+        logger.info("═══════════════════════════════════════════════════════════");
+        logger.info("  SETTING UP ZOOKEEPER WATCHERS");
+        logger.info("═══════════════════════════════════════════════════════════");
 
-    /**
-     * Load all properties from ZooKeeper on startup
-     */
-    private void loadAllPropertiesFromZookeeper() {
         try {
-            List<String> children = zooKeeper.getChildren(configPath, false);
-            
-            if (children == null || children.isEmpty()) {
-                logger.warn("⚠ No properties found in ZooKeeper path: {}", configPath);
+            if (zooKeeper.exists(configPath, false) == null) {
+                logger.error("✗ Config path does not exist: {}", configPath);
                 return;
             }
-            
-            logger.info("✓ Loading {} properties from ZooKeeper...", children.size());
-            
-            for (String propertyName : children) {
-                String nodePath = configPath + "/" + propertyName;
-                byte[] data = zooKeeper.getData(nodePath, false, null);
-                String propertyValue = new String(data);
-                
-                cachedProperties.put(propertyName, propertyValue);
-                logger.info("  ✓ Loaded: {} = {}", propertyName, propertyValue);
-            }
-            
-            logger.info("✓ All properties loaded successfully!");
-        } catch (InterruptedException | KeeperException e) {
-            logger.error("✗ Error loading properties from ZooKeeper", e);
-        }
-    }
 
-    /**
-     * Set up watchers for all properties to detect real-time changes
-     */
-    private void setupWatchersForAllProperties() {
-        try {
             List<String> children = zooKeeper.getChildren(configPath, false);
-            
-            if (children == null || children.isEmpty()) {
-                logger.warn("⚠ No properties to watch");
-                return;
-            }
-            
             logger.info("✓ Setting up watchers for {} properties...", children.size());
-            
-            for (String propertyName : children) {
-                String nodePath = configPath + "/" + propertyName;
-                
-                // Set a watcher on each property node
-                zooKeeper.getData(nodePath, event -> {
-                    logger.info("🔔 ZooKeeper Event detected!");
-                    logger.info("   Event Type: {}", event.getType());
-                    logger.info("   Event State: {}", event.getState());
-                    logger.info("   Event Path: {}", event.getPath());
-                    
-                    if (event.getType() == Watcher.Event.EventType.NodeDataChanged) {
-                        handlePropertyChanged(propertyName);
-                    } else if (event.getType() == Watcher.Event.EventType.NodeDeleted) {
-                        handlePropertyDeleted(propertyName);
-                    }
-                }, null);
+
+            for (String child : children) {
+                loadPropertyWithWatcher(child);
             }
-            
-            logger.info("✓ Watchers set up successfully!");
-        } catch (InterruptedException | KeeperException e) {
-            logger.error("✗ Error setting up watchers", e);
+
+            logger.info("✓ All watchers set up successfully!");
+            logger.info("═══════════════════════════════════════════════════════════");
+
+        } catch (KeeperException | InterruptedException e) {
+            logger.error("✗ Error setting up watchers: {}", e.getMessage(), e);
         }
     }
 
-    /**
-     * Handle property change event
-     */
+    private void loadPropertyWithWatcher(String propertyName) throws KeeperException, InterruptedException {
+        String nodePath = configPath + "/" + propertyName;
+        
+        byte[] data = zooKeeper.getData(nodePath, event -> {
+            if (event.getType() == Watcher.Event.EventType.NodeDataChanged) {
+                logger.info("🔔 Property change detected: {}", propertyName);
+                handlePropertyChanged(propertyName);
+            }
+        }, null);
+
+        if (data != null) {
+            String value = new String(data);
+            cachedProperties.put(propertyName, value);
+        }
+    }
+
     private void handlePropertyChanged(String propertyName) {
         try {
             String nodePath = configPath + "/" + propertyName;
+            
             byte[] data = zooKeeper.getData(nodePath, event -> {
                 if (event.getType() == Watcher.Event.EventType.NodeDataChanged) {
                     handlePropertyChanged(propertyName);
                 }
             }, null);
-            
+
             String newValue = new String(data);
             String oldValue = cachedProperties.put(propertyName, newValue);
-            
-            logger.warn("🔄 PROPERTY CHANGED:");
-            logger.warn("   Property: {}", propertyName);
-            logger.warn("   Old Value: {}", oldValue);
-            logger.warn("   New Value: {}", newValue);
-            
+
+            // Step 1: Update Spring Environment
+            updateSpringEnvironment(propertyName, newValue);
+
+            logger.warn("═══════════════════════════════════════════════════════════");
+            logger.warn("  🔄 PROPERTY CHANGED!");
+            logger.warn("     Property: {}", propertyName);
+            logger.warn("     Old: {}", maskSensitive(propertyName, oldValue));
+            logger.warn("     New: {}", maskSensitive(propertyName, newValue));
+            logger.warn("═══════════════════════════════════════════════════════════");
+
+            // Step 2: Trigger @RefreshScope bean refresh
+            refreshBeans();
+
         } catch (InterruptedException | KeeperException e) {
-            logger.error("✗ Error handling property change for: {}", propertyName, e);
+            logger.error("✗ Error handling property change: {}", e.getMessage(), e);
         }
     }
 
-    /**
-     * Handle property delete event
-     */
-    private void handlePropertyDeleted(String propertyName) {
-        String oldValue = cachedProperties.remove(propertyName);
-        
-        logger.warn("🗑️  PROPERTY DELETED:");
-        logger.warn("   Property: {}", propertyName);
-        logger.warn("   Value: {}", oldValue);
+    private void updateSpringEnvironment(String propertyName, String newValue) {
+        try {
+            MutablePropertySources propertySources = environment.getPropertySources();
+            String sourceName = ZookeeperPropertySourceInitializer.PROPERTY_SOURCE_NAME;
+
+            if (propertySources.contains(sourceName)) {
+                MapPropertySource existingSource = (MapPropertySource) propertySources.get(sourceName);
+                Map<String, Object> updatedProperties = new HashMap<>(existingSource.getSource());
+                updatedProperties.put(propertyName, newValue);
+                propertySources.replace(sourceName, new MapPropertySource(sourceName, updatedProperties));
+                logger.info("  ✓ Environment updated: {}", propertyName);
+            } else {
+                // PropertySource doesn't exist yet, create it
+                Map<String, Object> newProperties = new HashMap<>();
+                newProperties.put(propertyName, newValue);
+                propertySources.addFirst(new MapPropertySource(sourceName, newProperties));
+                logger.info("  ✓ Environment created with: {}", propertyName);
+            }
+        } catch (Exception e) {
+            logger.error("✗ Error updating Environment: {}", e.getMessage(), e);
+        }
     }
 
-    /**
-     * Get cached property value (loaded from ZooKeeper)
-     */
-    public String getPropertyValue(String propertyName) {
-        return cachedProperties.getOrDefault(propertyName, null);
+    private void refreshBeans() {
+        try {
+            logger.info("  🔄 Refreshing @RefreshScope beans...");
+            // Step 1: Refresh environment/context
+            contextRefresher.refresh();
+            // Step 2: Force recreate all @RefreshScope beans
+            refreshScope.refreshAll();
+            customDataSource.refreshHikariPool();
+            logger.info("  ✓ Beans refreshed!");
+        } catch (Exception e) {
+            logger.error("  ✗ Error refreshing beans: {}", e.getMessage(), e);
+        }
     }
 
-    /**
-     * Get all cached properties
-     */
+    private String maskSensitive(String propertyName, String value) {
+        if (propertyName.toLowerCase().contains("password") || 
+            propertyName.toLowerCase().contains("secret")) {
+            return "****";
+        }
+        return value;
+    }
+
     public Map<String, String> getAllProperties() {
         return new HashMap<>(cachedProperties);
     }
 
-    private void createPathIfNotExists(String path) throws Exception {
-        String[] parts = path.split("/");
-        StringBuilder currentPath = new StringBuilder();
-        
-        for (String part : parts) {
-            if (part.isEmpty()) continue;
-            currentPath.append("/").append(part);
-            
-            try {
-                if (zooKeeper.exists(currentPath.toString(), false) == null) {
-                    zooKeeper.create(currentPath.toString(), new byte[0], 
-                        org.apache.zookeeper.ZooDefs.Ids.OPEN_ACL_UNSAFE, 
-                        org.apache.zookeeper.CreateMode.PERSISTENT);
-                    logger.info("Created path: {}", currentPath);
-                }
-            } catch (org.apache.zookeeper.KeeperException.NodeExistsException e) {
-                // Path already exists, continue
-            }
-        }
+    public String getProperty(String key) {
+        return cachedProperties.get(key);
     }
 }
